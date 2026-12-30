@@ -1,0 +1,174 @@
+name: PluggedIn unsigned IPA
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/pluggedin-unsigned.yml
+
+permissions: {}
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+    steps:
+      - name: Build FreeRDP, compile PluggedIn and verify the unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ $(uname -s) != Darwin ]]; then
+              echo 'This build requires macOS and Xcode 26.5.' >&2
+              exit 1
+          fi
+
+          rev=b0bce0172a914874bbdc30f43255e65b9dd5e4dc
+          out=$(mktemp -d "$PWD/PluggedIn-build.XXXXXXXX")
+          logs="$out/logs"
+          mkdir "$logs"
+          printf 'Build directory: %s\n' "$out"
+          exec > >(tee "$logs/build.log") 2>&1
+          export LC_ALL=C
+          if [[ -d /Applications/Xcode_26.5.app/Contents/Developer ]]; then
+              export DEVELOPER_DIR=/Applications/Xcode_26.5.app/Contents/Developer
+          fi
+          mac=$(sw_vers -productVersion)
+          xc=$(xcodebuild -version)
+          sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+          printf 'macOS %s\n%s\niOS SDK %s\n' "$mac" "$xc" "$sdk"
+          [[ "$xc" == "Xcode 26.5"* ]] || { echo 'Xcode 26.5 is required.' >&2; exit 1; }
+          [[ "$sdk" =~ ^[0-9]+([.][0-9]+)*$ && "${sdk%%.*}" -ge 26 ]] || {
+              echo 'iOS SDK 26.0 or later is required.' >&2
+              exit 1
+          }
+
+          cd "$out"
+          git init -q source
+          cd source
+          git fetch --depth=1 https://github.com/TimBlazic/PluggedIn.git "$rev"
+          git checkout -q --detach FETCH_HEAD
+          [[ $(git rev-parse HEAD) == "$rev" ]]
+          git log -1 --format='%H %s'
+          cp Config/Local.example.xcconfig Config/Local.xcconfig
+          rm -rf build Payload PluggedIn.ipa
+
+          fw=Packages/RDPEngine/Artifacts/FreeRDP.xcframework
+          [[ ! -e "$fw" ]] || { echo 'Unexpected prebuilt FreeRDP.' >&2; exit 1; }
+          export FREERDP_BUILD_DIR="$out/freerdp"
+          collect_logs() {
+              local f
+              for f in "$FREERDP_BUILD_DIR"/iphone*/*.log; do
+                  if [[ -f "$f" ]]; then
+                      cp "$f" "$logs/$(basename "$(dirname "$f")")-$(basename "$f")"
+                  fi
+              done
+          }
+          trap collect_logs EXIT
+          bash Packages/RDPEngine/Scripts/build-freerdp.sh 2>&1 | tee "$logs/freerdp.log"
+          test -d "$fw"
+          test -s "$fw/Info.plist"
+          test -s "$fw/ios-arm64/libFreeRDP.a"
+          test -s "$fw/ios-arm64-simulator/libFreeRDP.a"
+          xcrun lipo "$fw/ios-arm64/libFreeRDP.a" -verify_arch arm64
+          cp "$fw/Info.plist" "$logs/FreeRDP-Info.plist"
+          echo "Verified $fw before building PluggedIn at $(date -u '+%FT%TZ')"
+
+          FREERDP_BUILT=$(date +%s) xcodebuild build \
+              -project PluggedIn.xcodeproj \
+              -scheme PluggedIn \
+              -configuration Release \
+              -destination "generic/platform=iOS" \
+              -derivedDataPath build \
+              CODE_SIGNING_ALLOWED=NO \
+              CODE_SIGNING_REQUIRED=NO \
+              CODE_SIGN_IDENTITY="" 2>&1 | tee "$logs/xcodebuild.log"
+
+          mkdir -p Payload
+          # macOS cp, copying only the iPhoneOS application bundle.
+          # shellcheck disable=SC2336
+          cp -r build/Build/Products/Release-iphoneos/*.app Payload/
+          app=Payload/PluggedIn.app
+          bin="$app/PluggedIn"
+          test -x "$bin"
+          xcrun lipo "$bin" -verify_arch arm64
+          xcrun otool -arch arm64 -l "$bin" > "$logs/load-commands.txt"
+          grep -q 'LC_BUILD_VERSION' "$logs/load-commands.txt"
+          if grep -q 'LC_CODE_SIGNATURE' "$logs/load-commands.txt" || codesign -d "$app" 2>/dev/null; then
+              echo 'Unexpected code signature.' >&2
+              exit 1
+          fi
+          # Check the linked device executable as well as the build-time package graph.
+          grep -q 'CFreeRDPBridge' "$logs/xcodebuild.log"
+          xcrun nm -arch arm64 -U "$bin" > "$out/symbols.txt"
+          if grep -E '[[:space:]]_(freerdp_connect|RDPSessionConnect)$' "$out/symbols.txt" > "$logs/rdp-symbols.txt" &&
+             grep -q ' _freerdp_connect$' "$logs/rdp-symbols.txt" &&
+             grep -q ' _RDPSessionConnect$' "$logs/rdp-symbols.txt"; then
+              cat "$logs/rdp-symbols.txt"
+          else
+              # Stripped binaries retain the Swift class name and FreeRDP logging categories.
+              if ! grep -aFq 'FreeRDPEngine' "$bin" || ! grep -aFq 'com.freerdp.' "$bin"; then
+                  echo 'Missing linked FreeRDP engine.' >&2
+                  exit 1
+              fi
+          fi
+          zip -r PluggedIn.ipa Payload
+          unzip -tq PluggedIn.ipa
+          python3 - <<'PY'
+          import plistlib
+          from zipfile import ZipFile
+          from pathlib import Path
+          base = "Payload/PluggedIn.app/"
+          with ZipFile("PluggedIn.ipa") as z:
+              names = z.namelist()
+              if base not in names or any(n != "Payload/" and not n.startswith(base) for n in names):
+                  raise SystemExit("Unexpected IPA structure")
+              if any("_CodeSignature/" in n or n.endswith("embedded.mobileprovision") for n in names):
+                  raise SystemExit("Found a signature directory or a provisioning profile")
+              p = plistlib.loads(z.read(base + "Info.plist"))
+              if p["CFBundleExecutable"] != "PluggedIn" or "iPhoneOS" not in p["CFBundleSupportedPlatforms"]:
+                  raise SystemExit("Incorrect product or platform")
+              if z.read(base + "PluggedIn") != Path(base + "PluggedIn").read_bytes():
+                  raise SystemExit("The executable in the IPA differs from the verified build")
+              print("Verified", base, p["CFBundleIdentifier"], p.get("DTSDKName", ""))
+          PY
+          mv PluggedIn.ipa "$out/PluggedIn.ipa"
+          cd "$out"
+          {
+              printf 'macOS %s\n%s\niOS SDK %s\nSource %s\n' "$mac" "$xc" "$sdk" "$rev"
+              echo 'FreeRDP.xcframework built and verified before xcodebuild build.'
+              echo 'Verified Payload/PluggedIn.app (unsigned, iPhoneOS, arm64, FreeRDP).'
+              printf 'PluggedIn.ipa size in bytes: %s\n' "$(stat -f %z PluggedIn.ipa)"
+              shasum -a 256 PluggedIn.ipa
+          } | tee "$logs/summary.txt"
+          echo "IPA: $out/PluggedIn.ipa"
+
+      - name: Upload the verified IPA
+        id: ipa
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: PluggedIn-build.*/PluggedIn.ipa
+          archive: false
+          if-no-files-found: error
+
+      - name: Show build details
+        shell: bash
+        env:
+          IPA_URL: ${{ steps.ipa.outputs.artifact-url }}
+        run: |
+          {
+            printf '### [PluggedIn.ipa](%s)\n\n```text\n' "$IPA_URL"
+            cat PluggedIn-build.*/logs/summary.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Save full build logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: PluggedIn-logs
+          path: PluggedIn-build.*/logs/
+          if-no-files-found: warn
+          retention-days: 7
