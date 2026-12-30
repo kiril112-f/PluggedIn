@@ -1,0 +1,41 @@
+name: Build PluggedIn IPA
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare Local.xcconfig
+        run: cp Config/Local.example.xcconfig Config/Local.xcconfig
+
+      # Uncomment these 3 lines if RDP is needed (Windows Pro / Linux GNOME):
+      # - name: Build FreeRDP
+      #   run: bash Packages/RDPEngine/Scripts/build-freerdp.sh
+
+      - name: Build Unsigned App
+        run: |
+          FREERDP_BUILT=$(date +%s) xcodebuild build \
+            -project PluggedIn.xcodeproj \
+            -scheme PluggedIn \
+            -configuration Release \
+            -destination "generic/platform=iOS" \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY=""
+
+      - name: Package IPA
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/*.app Payload/
+          zip -r PluggedIn.ipa Payload
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: PluggedIn-IPA
+          path: PluggedIn.ipa
