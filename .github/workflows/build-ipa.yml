@@ -6,13 +6,15 @@ on:
 jobs:
   build:
     runs-on: macos-26
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
       - name: Prepare Local.xcconfig
         run: cp Config/Local.example.xcconfig Config/Local.xcconfig
 
-      - name: Build FreeRDP`n        run: bash Packages/RDPEngine/Scripts/build-freerdp.sh
+      - name: Build FreeRDP
+        run: bash Packages/RDPEngine/Scripts/build-freerdp.sh
 
       - name: Build Unsigned App
         run: |
