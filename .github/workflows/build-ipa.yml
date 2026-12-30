@@ -2,22 +2,36 @@ name: Build PluggedIn IPA
 
 on:
   workflow_dispatch:
+  push:
+    branches: [codex/pluggedin-unsigned-ipa]
+    paths: [.github/workflows/build-ipa.yml]
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: macos-26-intel
+    timeout-minutes: 45
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Prepare Local.xcconfig
-        run: cp Config/Local.example.xcconfig Config/Local.xcconfig
-
-      # Uncomment these 3 lines if RDP is needed (Windows Pro / Linux GNOME):
-      # - name: Build FreeRDP
-      #   run: bash Packages/RDPEngine/Scripts/build-freerdp.sh
-
-      - name: Build Unsigned App
+      - name: Check the toolchain and prepare Local.xcconfig
         run: |
+          sw_vers
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          test ! -e Packages/RDPEngine/Artifacts/FreeRDP.xcframework
+          cp Config/Local.example.xcconfig Config/Local.xcconfig
+
+      - name: Build unsigned iOS release
+        shell: bash
+        run: |
+          set -o pipefail
           FREERDP_BUILT=$(date +%s) xcodebuild build \
             -project PluggedIn.xcodeproj \
             -scheme PluggedIn \
@@ -26,16 +40,41 @@ jobs:
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
+            CODE_SIGN_IDENTITY="" 2>&1 | tee xcodebuild.log
 
-      - name: Package IPA
+      - name: Package and verify unsigned IPA
         run: |
           mkdir -p Payload
           cp -r build/Build/Products/Release-iphoneos/*.app Payload/
+          app=Payload/PluggedIn.app
+          test -f "$app/Info.plist"
+          test -x "$app/PluggedIn"
+          test ! -e "$app/_CodeSignature"
+          test ! -e "$app/embedded.mobileprovision"
+          xcrun lipo "$app/PluggedIn" -verify_arch arm64
+          if codesign -d "$app/PluggedIn" 2>/dev/null; then
+            echo "Unexpected code signature on the app executable" >&2
+            exit 1
+          fi
           zip -r PluggedIn.ipa Payload
+          unzip -tq PluggedIn.ipa
+          unzip -Z1 PluggedIn.ipa > contents.txt
+          grep -Fx 'Payload/PluggedIn.app/' contents.txt
+          grep -Fx 'Payload/PluggedIn.app/PluggedIn' contents.txt
+          stat -f '%N %z bytes' PluggedIn.ipa
+          shasum -a 256 PluggedIn.ipa
 
       - name: Upload IPA
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: PluggedIn-IPA
           path: PluggedIn.ipa
+          archive: false
+          if-no-files-found: error
+
+      - name: Save the complete Xcode log on failure
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: xcodebuild-log
+          path: xcodebuild.log
+          if-no-files-found: ignore
