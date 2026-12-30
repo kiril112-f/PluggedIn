@@ -1,0 +1,92 @@
+name: PluggedIn RDP simulator tests
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - .github/workflows/pluggedin-rdp-tests.yml
+
+permissions: {}
+
+jobs:
+  test:
+    runs-on: macos-26
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.5.app/Contents/Developer
+      FREERDP_BUILD_DIR: ${{ github.workspace }}/rdp-build
+      JOBS: '3'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Check Xcode and fetch the IPA source revision
+        run: |
+          set -euo pipefail
+          sw_vers
+          xcodebuild -version | tee xcode-version.txt
+          grep -q '^Xcode 26\.5$' xcode-version.txt
+          sdk=$(xcrun --sdk iphoneos --show-sdk-version)
+          echo "iPhoneOS SDK $sdk"
+          [[ "${sdk%%.*}" -ge 26 ]]
+          rev=b0bce0172a914874bbdc30f43255e65b9dd5e4dc
+          git init -q source
+          cd source
+          git fetch --depth=1 https://github.com/TimBlazic/PluggedIn.git "$rev"
+          git checkout -q --detach FETCH_HEAD
+          [[ $(git rev-parse HEAD) == "$rev" ]]
+          cp Config/Local.example.xcconfig Config/Local.xcconfig
+          rm -rf build Payload PluggedIn.ipa
+
+      - name: Build and verify FreeRDP for device and simulator
+        run: |
+          set -euo pipefail
+          cd source
+          bash Packages/RDPEngine/Scripts/build-freerdp.sh 2>&1 | tee ../freerdp.log
+          fw=Packages/RDPEngine/Artifacts/FreeRDP.xcframework
+          test -d "$fw"
+          test -s "$fw/ios-arm64/libFreeRDP.a"
+          test -s "$fw/ios-arm64-simulator/libFreeRDP.a"
+
+      - name: Test RDPEngine against the project's loopback-only Mac test server
+        run: |
+          set -euo pipefail
+          cd source
+          bash Packages/RDPEngine/Scripts/test-computer.sh 33890 > ../local-server.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for ((i=0; i<900; ++i)); do
+            if ! kill -0 "$server" 2>/dev/null; then
+              cat ../local-server.log
+              exit 1
+            fi
+            if lsof -nP -a -p "$server" -iTCP:33890 -sTCP:LISTEN; then break; fi
+            sleep 2
+          done
+          lsof -nP -a -p "$server" -iTCP:33890 -sTCP:LISTEN
+          FREERDP_BUILT=$(date +%s) TEST_RUNNER_RDP_TEST_PORT=33890 xcodebuild test \
+            -project PluggedIn.xcodeproj -scheme PluggedIn \
+            -only-testing:RDPEngineTests -parallel-testing-enabled NO \
+            -destination 'platform=iOS Simulator,name=iPhone 17' \
+            -derivedDataPath build -resultBundlePath ../Tests.xcresult \
+            2>&1 | tee ../rdp-tests.log
+
+      - name: Show test results
+        if: always()
+        run: |
+          if [[ -d Tests.xcresult ]]; then
+            xcrun xcresulttool get test-results summary --path Tests.xcresult | tee results.json
+            xcrun xcresulttool get test-results tests --path Tests.xcresult > tests.json
+          fi
+
+      - name: Keep test results and logs
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: PluggedIn-RDP-tests
+          path: |
+            results.json
+            tests.json
+            *.log
+            rdp-build/iphone*/*.log
+            rdp-build/test-computer/*.log
+          retention-days: 7
